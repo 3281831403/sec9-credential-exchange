@@ -83,14 +83,17 @@ def _fail(result, stage, reason):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(CORE_STAGES[: CORE_STAGES.index(stage)])
+    result["stages"] = list(CORE_STAGES[: CORE_STAGES.index(stage) + 1])
+    # A refusal never leaks the presented token's mask, names or window.
+    result["mask"] = None
+    result["scopes"] = None
+    result["expires"] = None
     return result
 
 
 def describe(profile=DEFAULT_PROFILE):
     """Report the audience width, scope budget and blob length of a profile."""
-    _profile(profile)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = _profile(profile)
     return {
         "profile": profile,
         "aud_len": entry["aud_len"],
@@ -104,7 +107,7 @@ def encode_token(token, profile=DEFAULT_PROFILE):
     entry = _profile(profile)
     issuer = _pad(str(token["issuer"]).encode("ascii"), 4)
     subject = _pad(str(token["subject"]).encode("ascii"), 8)
-    audience = _pad(str(token["audience"]).encode("ascii")[: entry["aud_len"]], entry["aud_len"])
+    audience = _pad(str(token["audience"]).encode("ascii"), entry["aud_len"])
     issued = int(token["issued"])
     expires = int(token["expires"])
     if not 0 <= issued <= MAX_TIME or not 0 <= expires <= MAX_TIME:
@@ -171,7 +174,7 @@ def downgrade(granted, requested):
     """Return the requested mask, refusing anything outside the granted set."""
     have = _mask(granted)
     want = _mask(requested)
-    if want & have == 0:
+    if want & ~have:
         raise ValueError(ERROR)
     return want
 
@@ -191,29 +194,31 @@ def exchange(token, request, profile=DEFAULT_PROFILE, now=0):
     }
     try:
         audience = str(request["audience"])
-        requested = list(request["scopes"])
+        requested = _mask(list(request["scopes"]))
         stamp = int(now)
+        token_audience = str(token["audience"])
+        issuer = str(token["issuer"])
+        issued = int(token["issued"])
+        expires = int(token["expires"])
+        granted = _mask(token["scopes"])
     except (KeyError, TypeError, ValueError):
         return _fail(result, "parse", "malformed_request")
     if not 0 <= stamp <= MAX_TIME:
         return _fail(result, "parse", "malformed_request")
-    result["mask"] = _mask(token["scopes"])
-    if audience not in str(token["audience"]):
+    if audience != token_audience:
         return _fail(result, "audience", "audience_mismatch")
-    if str(token["issuer"]).lower() not in TRUST[profile]:
+    if issuer not in TRUST[profile]:
         return _fail(result, "issuer", "untrusted_issuer")
-    if stamp > int(token["expires"]):
+    if stamp < issued or stamp >= expires:
         return _fail(result, "window", "outside_window")
-    try:
-        mask = downgrade(token["scopes"], requested)
-    except ValueError:
+    if requested & ~granted:
         return _fail(result, "scope", "scope_escalation")
     result["state"] = "exchanged"
     result["stage"] = "scope"
     result["stages"] = list(CORE_STAGES)
-    result["mask"] = mask
-    result["scopes"] = _names(mask)
-    result["expires"] = int(token["expires"])
+    result["mask"] = requested
+    result["scopes"] = _names(requested)
+    result["expires"] = expires
     return result
 
 
